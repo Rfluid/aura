@@ -397,6 +397,10 @@ Claude Code OAuth tokens are stored in the macOS Keychain on Darwin (service
 get a "Keychain read failed" warning, run Claude Code at least once to
 populate the entry, then restart Aura.
 
+Aura reads the entry through `/usr/bin/security` (the same tool Claude Code
+uses to create it) and caches the credentials in memory, so it should not ask
+for your login password on every poll.
+
 ### System dependencies (Windows)
 
 No system packages required — the MSVC C runtime ships with Windows. To
