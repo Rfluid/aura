@@ -149,6 +149,10 @@ impl QuotaApi {
 
         if response.status() != 200 {
             let status = response.status();
+            if status == 401 {
+                // Cached token was rejected; re-read credentials next poll.
+                oauth::invalidate();
+            }
             let body = response
                 .body_mut()
                 .read_to_string()

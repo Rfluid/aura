@@ -27,6 +27,7 @@ use std::{
     fs,
     io::Write,
     path::{Path, PathBuf},
+    sync::Mutex,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
@@ -84,10 +85,6 @@ const KEYCHAIN_SERVICE: &str = "Claude Code-credentials";
 fn keychain_account() -> Result<String> {
     std::env::var("USER").context("USER env var unset; cannot resolve Keychain account")
 }
-
-/// `errSecItemNotFound` from `<Security/SecBase.h>`.
-#[cfg(target_os = "macos")]
-const ERR_SEC_ITEM_NOT_FOUND: i32 = -25300;
 
 /// Windows Credential Manager target name Claude Code uses for the OAuth blob.
 #[cfg(target_os = "windows")]
@@ -150,30 +147,48 @@ fn save_to_wincred(fresh: &ClaudeOauth) -> Result<()> {
         .map_err(|e| anyhow!("Credential Manager write failed: {e}"))
 }
 
+/// `security` exit status for "The specified item could not be found".
+#[cfg(target_os = "macos")]
+const SECURITY_EXIT_ITEM_NOT_FOUND: i32 = 44;
+
+/// Read the raw credential blob via `/usr/bin/security`. Claude Code creates
+/// the item with that tool, so it is already in the item's access list; going
+/// through the Security framework from the Aura binary instead triggers a
+/// password prompt that "Always Allow" doesn't stick to (the grant is tied to
+/// Aura's code signature). Returns `Ok(None)` when no entry exists.
+#[cfg(target_os = "macos")]
+fn read_keychain_blob() -> Result<Option<String>> {
+    let account = keychain_account()?;
+    let out = std::process::Command::new("/usr/bin/security")
+        .args(["find-generic-password", "-s", KEYCHAIN_SERVICE, "-a"])
+        .arg(&account)
+        .arg("-w")
+        .output()
+        .context("running /usr/bin/security")?;
+
+    if out.status.success() {
+        let blob =
+            String::from_utf8(out.stdout).context("Keychain credential blob is not UTF-8")?;
+        return Ok(Some(blob.trim_end().to_string()));
+    }
+    match out.status.code() {
+        Some(SECURITY_EXIT_ITEM_NOT_FOUND) => Ok(None),
+        code => Err(anyhow!("Keychain read failed (security exit {code:?})")),
+    }
+}
+
 /// Try to fetch the OAuth blob from the macOS login Keychain. Returns
 /// `Ok(None)` when no entry exists so callers can fall back to the
 /// on-disk file.
 #[cfg(target_os = "macos")]
 fn read_from_keychain() -> Result<Option<ClaudeOauth>> {
-    use security_framework::passwords::get_generic_password;
-
-    let account = keychain_account()?;
-    match get_generic_password(KEYCHAIN_SERVICE, &account) {
-        Ok(bytes) => {
-            let content =
-                std::str::from_utf8(&bytes).context("Keychain credential blob is not UTF-8")?;
+    match read_keychain_blob()? {
+        Some(content) => {
             let file: CredentialsFile =
-                serde_json::from_str(content).context("parsing credentials from Keychain")?;
+                serde_json::from_str(&content).context("parsing credentials from Keychain")?;
             Ok(Some(file.claude_ai_oauth))
         }
-        Err(e) => {
-            let code = e.code();
-            if code == ERR_SEC_ITEM_NOT_FOUND {
-                Ok(None)
-            } else {
-                Err(anyhow!("Keychain read failed (OSStatus {code})"))
-            }
-        }
+        None => Ok(None),
     }
 }
 
@@ -181,33 +196,26 @@ fn read_from_keychain() -> Result<Option<ClaudeOauth>> {
 /// keys present in the existing entry (e.g. `mcpOAuth`).
 #[cfg(target_os = "macos")]
 fn save_to_keychain(fresh: &ClaudeOauth) -> Result<()> {
-    use security_framework::passwords::{get_generic_password, set_generic_password};
+    use security_framework::passwords::set_generic_password;
 
     let account = keychain_account()?;
 
     // Round-trip the existing blob so we don't strip extra top-level
     // keys Claude Code may have added.
-    let serialized = match get_generic_password(KEYCHAIN_SERVICE, &account) {
-        Ok(bytes) => {
-            let content =
-                std::str::from_utf8(&bytes).context("existing Keychain blob is not UTF-8")?;
+    let serialized = match read_keychain_blob()? {
+        Some(content) => {
             let mut file: CredentialsFile =
-                serde_json::from_str(content).context("parsing existing Keychain credentials")?;
+                serde_json::from_str(&content).context("parsing existing Keychain credentials")?;
             file.claude_ai_oauth = fresh.clone();
             serde_json::to_string_pretty(&file)?
         }
-        Err(e) => {
-            let code = e.code();
-            if code == ERR_SEC_ITEM_NOT_FOUND {
-                // No prior entry — write a minimal one.
-                let file = CredentialsFile {
-                    claude_ai_oauth: fresh.clone(),
-                    other: serde_json::Map::new(),
-                };
-                serde_json::to_string_pretty(&file)?
-            } else {
-                return Err(anyhow!("Keychain read failed (OSStatus {code})"));
-            }
+        None => {
+            // No prior entry — write a minimal one.
+            let file = CredentialsFile {
+                claude_ai_oauth: fresh.clone(),
+                other: serde_json::Map::new(),
+            };
+            serde_json::to_string_pretty(&file)?
         }
     };
 
@@ -365,9 +373,19 @@ pub fn save(claude_config_dir: &Path, fresh: &ClaudeOauth) -> Result<()> {
 
 /// Convenience: read creds, refresh if needed, persist the refreshed copy,
 /// return the freshest credentials.
+///
+/// Credentials are cached for the life of the process, keyed by config dir,
+/// so a poll loop doesn't hit the Keychain (and its prompts) every tick. The
+/// cache is bypassed once the token nears expiry or after [`invalidate`].
 pub fn ensure_fresh(claude_config_dir: &Path) -> Result<ClaudeOauth> {
+    if let Some(creds) = cached(claude_config_dir) {
+        if !is_expired(&creds) {
+            return Ok(creds);
+        }
+    }
     let creds = read(claude_config_dir)?;
     if !is_expired(&creds) {
+        store_cache(claude_config_dir, &creds);
         return Ok(creds);
     }
     let new = refresh(&creds)?;
@@ -375,5 +393,31 @@ pub fn ensure_fresh(claude_config_dir: &Path) -> Result<ClaudeOauth> {
         // Non-fatal: we can still use the freshly refreshed in-memory creds.
         eprintln!("warning: failed to persist refreshed credentials: {e}");
     }
+    store_cache(claude_config_dir, &new);
     Ok(new)
+}
+
+/// Process-wide credential cache: config dir → last known good credentials.
+static CACHE: Mutex<Option<(PathBuf, ClaudeOauth)>> = Mutex::new(None);
+
+fn cached(dir: &Path) -> Option<ClaudeOauth> {
+    let guard = CACHE.lock().ok()?;
+    match guard.as_ref() {
+        Some((d, c)) if d == dir => Some(c.clone()),
+        _ => None,
+    }
+}
+
+fn store_cache(dir: &Path, creds: &ClaudeOauth) {
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = Some((dir.to_path_buf(), creds.clone()));
+    }
+}
+
+/// Drop the cached credentials, e.g. after the API rejected the token, so the
+/// next [`ensure_fresh`] re-reads them from the Keychain / file.
+pub fn invalidate() {
+    if let Ok(mut guard) = CACHE.lock() {
+        *guard = None;
+    }
 }
