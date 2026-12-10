@@ -37,9 +37,9 @@ clap_complete         = "4"
 # (`~/.gemini/antigravity-cli/conversation_summaries.db`) rather than JSONL.
 # `libsqlite3-sys/bundled` compiles the amalgamation in-tree so no host
 # libsqlite3 is required on any of the six release targets.
-diesel                = { version = "2.3", default-features = false, features = ["sqlite"] }
+diesel                = { version = "2.4", default-features = false, features = ["sqlite"] }
 dirs                  = "7"
-libsqlite3-sys        = { version = "0.38", features = ["bundled"] }
+libsqlite3-sys        = { version = "0.40", features = ["bundled"] }
 notify-debouncer-mini = "0.7"
 semver                = { version = "1", features = ["serde"] }
 serde                 = { version = "1", features = ["derive"] }
